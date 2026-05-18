@@ -1,0 +1,50 @@
+# 8通道弹性波碰撞检测MLP - 超参数配置
+
+# 数据
+data:
+  num_channels: 8
+  samples_per_channel: 1000
+  sample_rate: 10000  # 10kHz (1000点/100ms)
+  synthetic_normal_count: 1000
+  synthetic_collision_count: 1000
+
+# 特征工程
+features:
+  # 时域特征: rms, peak, zcr, crest_factor
+  time_domain: [rms, peak, zcr, crest_factor]
+  # 小波特征: Haar DWT 3级分解能量
+  wavelet:
+    wavelet_type: haar
+    decomposition_level: 3
+    # 提取: cD1_energy, cD2_energy, cD3_energy, cA3_energy
+  features_per_channel: 8
+  total_features: 64  # 8 channels × 8 features
+
+# 模型
+model:
+  input_dim: 64
+  hidden_dims: [32, 16]
+  output_dim: 1
+  activation: relu
+
+# 训练
+training:
+  batch_size: 64
+  epochs: 200
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  loss_type: focal  # focal / bce
+  focal_gamma: 2.0
+  focal_alpha: 0.25
+  early_stopping_patience: 20
+  train_ratio: 0.8
+  random_seed: 42
+
+# 推理
+inference:
+  collision_threshold: 0.5
+
+# 导出
+export:
+  onnx_path: outputs/model.onnx
+  quantize_int8: false
