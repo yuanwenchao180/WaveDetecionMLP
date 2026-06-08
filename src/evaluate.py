@@ -1,8 +1,8 @@
-"""评估脚本：碰撞检测 + 通道定位评估。
+"""评估脚本：6分类 + 推理二分类映射评估。
 
 输出指标:
-- 碰撞检测: Accuracy, Precision, Recall, F1, 混淆矩阵
-- 通道定位(碰撞样本): argmax(energy)准确率
+- 6分类: Accuracy, per-class Precision/Recall/F1, 混淆矩阵
+- 推理二分类: 碰撞/非碰撞的 Accuracy, Precision, Recall, F1
 - 推理延迟统计
 """
 
@@ -11,7 +11,7 @@ import time
 import yaml
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 from pathlib import Path
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
@@ -22,19 +22,19 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.model import CollisionMLP
-from src.dataset import CollisionDataset
-from src.features import locate_collision_channel, extract_features
+from src.dataset import CollisionDataset, CLASS_NAMES, NUM_CLASSES
 
 
 def load_model(model_path: str, cfg: dict) -> CollisionMLP:
     model = CollisionMLP(
         input_dim=cfg['model']['input_dim'],
-        hidden_dims=cfg['model']['hidden_dims']
+        hidden_dims=cfg['model']['hidden_dims'],
+        output_dim=cfg['model']['output_dim'],
     )
-    checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
+    checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
     model.load_state_dict(checkpoint['model_state_dict'])
     model.eval()
-    return model
+    return model, checkpoint
 
 
 def evaluate(config_path: str = None):
@@ -47,22 +47,16 @@ def evaluate(config_path: str = None):
     seed = cfg['training']['random_seed']
     torch.manual_seed(seed)
 
-    # 加载数据
-    data_dirs = [
-        str(PROJECT_ROOT / "data" / "synthetic"),
-        str(PROJECT_ROOT / "data" / "collision"),
-        str(PROJECT_ROOT / "data" / "normal"),
+    # 加载验证集(使用预划分的val目录)
+    val_dirs = [
+        str(PROJECT_ROOT / "data" / "synthetic" / "val"),
     ]
-    dataset = CollisionDataset(data_dirs, precompute_features=True,
-                               wavelet_level=cfg['features']['wavelet']['decomposition_level'])
-
-    # 使用与训练相同的划分获取验证集
-    train_ratio = cfg['training']['train_ratio']
-    train_size = int(len(dataset) * train_ratio)
-    val_size = len(dataset) - train_size
-    _, val_dataset = random_split(
-        dataset, [train_size, val_size],
-        generator=torch.Generator().manual_seed(seed)
+    dataset = CollisionDataset(
+        val_dirs,
+        precompute_features=True,
+        wavelet_level=cfg['features']['wavelet']['decomposition_level'],
+        window_size=cfg['features']['window_size'],
+        window_count=cfg['features']['window_count'],
     )
 
     # 加载模型
@@ -71,94 +65,88 @@ def evaluate(config_path: str = None):
         print(f"Error: model not found at {model_path}")
         print("Please run train.py first.")
         return
-    model = load_model(str(model_path), cfg)
+    model, checkpoint = load_model(str(model_path), cfg)
+
+    # 应用特征标准化(从训练集计算的参数)
+    if 'feat_mean' in checkpoint and 'feat_std' in checkpoint:
+        dataset.set_normalization(checkpoint['feat_mean'], checkpoint['feat_std'])
+
+    collision_classes = cfg['data']['collision_classes']
     threshold = cfg['inference']['collision_threshold']
 
     print("=" * 60)
-    print("碰撞检测MLP评估报告")
+    print("碰撞检测MLP评估报告 (6分类)")
     print("=" * 60)
     print(f"模型参数量: {model.count_parameters()}")
-    print(f"评估样本数: {len(val_dataset)}")
-    print(f"碰撞阈值: {threshold}")
+    print(f"评估样本数: {len(dataset)}")
+    print(f"碰撞类别: {[CLASS_NAMES[i] for i in collision_classes]}")
+    print(f"非碰撞类别: {[CLASS_NAMES[i] for i in range(NUM_CLASSES) if i not in collision_classes]}")
     print()
 
-    # === 碰撞检测评估 ===
+    # === 6分类评估 ===
     all_labels = []
     all_preds = []
-    all_probs = []
-    all_channels_true = []
-    all_channels_pred = []
-
-    # 加载不预计算特征的数据集，用于通道定位
-    raw_dataset = CollisionDataset(data_dirs, precompute_features=False,
-                                   wavelet_level=cfg['features']['wavelet']['decomposition_level'])
-    _, raw_val_indices = random_split(
-        raw_dataset, [train_size, val_size],
-        generator=torch.Generator().manual_seed(seed)
-    )
-    raw_val_indices = raw_val_indices.indices
 
     with torch.no_grad():
-        for i in range(len(val_dataset)):
-            features, collision_label, channel_label = val_dataset[i]
-            logit = model(features.unsqueeze(0))
-            prob = torch.sigmoid(logit).item()
-            pred = 1 if prob > threshold else 0
-
-            all_labels.append(int(collision_label.item()))
+        for i in range(len(dataset)):
+            features, label = dataset[i]
+            logits = model(features.unsqueeze(0))
+            pred = torch.argmax(logits, dim=1).item()
+            all_labels.append(label.item())
             all_preds.append(pred)
-            all_probs.append(prob)
 
-            # 通道定位评估（仅碰撞样本）
-            if int(collision_label.item()) == 1 and int(channel_label.item()) >= 0:
-                raw_signal_data = raw_dataset.samples[raw_val_indices[i]][0]
-                pred_channel = locate_collision_channel(raw_signal_data)
-                all_channels_true.append(int(channel_label.item()))
-                all_channels_pred.append(pred_channel)
-
-    # --- 碰撞检测指标 ---
+    # --- 6分类指标 ---
     print("-" * 60)
-    print("【碰撞检测 (二分类)】")
+    print("【6分类评估】")
     print("-" * 60)
     acc = accuracy_score(all_labels, all_preds)
-    prec = precision_score(all_labels, all_preds, zero_division=0)
-    rec = recall_score(all_labels, all_preds, zero_division=0)
-    f1 = f1_score(all_labels, all_preds, zero_division=0)
-
-    print(f"  Accuracy:  {acc:.4f}")
-    print(f"  Precision: {prec:.4f}")
-    print(f"  Recall:    {rec:.4f}")
-    print(f"  F1-Score:  {f1:.4f}")
+    print(f"  Overall Accuracy: {acc:.4f}")
     print()
+    print("  Per-class Report:")
+    print(classification_report(
+        all_labels, all_preds,
+        labels=list(range(NUM_CLASSES)),
+        target_names=CLASS_NAMES,
+        zero_division=0
+    ))
+    print("  混淆矩阵:")
+    cm = confusion_matrix(all_labels, all_preds, labels=list(range(NUM_CLASSES)))
+    header = "         " + "  ".join(f"{n:>7s}" for n in CLASS_NAMES)
+    print(header)
+    for i, row in enumerate(cm):
+        row_str = "  ".join(f"{v:7d}" for v in row)
+        print(f"  {CLASS_NAMES[i]:>7s}  {row_str}")
+    print()
+
+    # --- 推理二分类映射评估 ---
+    print("-" * 60)
+    print("【推理二分类映射 (碰撞/非碰撞)】")
+    print("-" * 60)
+    binary_labels = [1 if l in collision_classes else 0 for l in all_labels]
+    binary_preds = [1 if p in collision_classes else 0 for p in all_preds]
+
+    b_acc = accuracy_score(binary_labels, binary_preds)
+    b_prec = precision_score(binary_labels, binary_preds, zero_division=0)
+    b_rec = recall_score(binary_labels, binary_preds, zero_division=0)
+    b_f1 = f1_score(binary_labels, binary_preds, zero_division=0)
+
+    print(f"  Accuracy:  {b_acc:.4f}")
+    print(f"  Precision: {b_prec:.4f}")
+    print(f"  Recall:    {b_rec:.4f}")
+    print(f"  F1-Score:  {b_f1:.4f}")
+    print()
+    b_cm = confusion_matrix(binary_labels, binary_preds)
     print("  混淆矩阵 (行=真实, 列=预测):")
-    cm = confusion_matrix(all_labels, all_preds)
-    print(f"              Pred=0  Pred=1")
-    print(f"    True=0    {cm[0][0]:5d}   {cm[0][1]:5d}")
-    print(f"    True=1    {cm[1][0]:5d}   {cm[1][1]:5d}")
+    print(f"              Pred=非碰撞  Pred=碰撞")
+    print(f"    True=非碰撞    {b_cm[0][0]:5d}      {b_cm[0][1]:5d}")
+    print(f"    True=碰撞      {b_cm[1][0]:5d}      {b_cm[1][1]:5d}")
     print()
-
-    # --- 通道定位评估 ---
-    if all_channels_true:
-        print("-" * 60)
-        print("【通道定位 (能量argmax规则, 仅碰撞样本)】")
-        print("-" * 60)
-        ch_acc = accuracy_score(all_channels_true, all_channels_pred)
-        print(f"  通道定位准确率: {ch_acc:.4f} ({sum(1 for t, p in zip(all_channels_true, all_channels_pred) if t == p)}/{len(all_channels_true)})")
-        print()
-        print("  逐通道详情:")
-        print(classification_report(
-            all_channels_true, all_channels_pred,
-            labels=list(range(8)),
-            target_names=[f"Ch{i}" for i in range(8)],
-            zero_division=0
-        ))
 
     # --- 推理延迟 ---
     print("-" * 60)
     print("【推理延迟】")
     print("-" * 60)
     dummy_input = torch.randn(1, cfg['model']['input_dim'])
-    # Warmup
     for _ in range(100):
         model(dummy_input)
 

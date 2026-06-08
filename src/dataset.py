@@ -1,4 +1,7 @@
-"""数据加载模块：支持读取合成npy数据和真实xlsx数据。"""
+"""数据加载模块：支持读取合成npy数据和真实xlsx数据(8通道×8000点)。
+
+6分类标签: normal=0, bike=1, cone=2, scratch=3, dummy=4, tire=5
+"""
 
 import os
 import re
@@ -9,22 +12,31 @@ from pathlib import Path
 
 from src.features import extract_features
 
+# 类别名称到标签的映射
+CLASS_MAP = {
+    'normal': 0,
+    'bike': 1,
+    'cone': 2,
+    'scratch': 3,
+    'dummy': 4,
+    'tire': 5,
+}
+CLASS_NAMES = ['normal', 'bike', 'cone', 'scratch', 'dummy', 'tire']
+NUM_CLASSES = 6
+
 
 class CollisionDataset(Dataset):
-    """碰撞检测数据集。
+    """碰撞检测数据集(6分类)。
 
-    加载合成数据(npy) 和真实数据(xlsx)，提取特征后返回(特征向量, 碰撞标签, 通道标签)。
+    加载合成数据(npy) 和真实数据(xlsx)，提取特征后返回(特征向量, 类别标签)。
     """
 
-    def __init__(self, data_dirs: list, precompute_features: bool = True, wavelet_level: int = 3):
-        """
-        Args:
-            data_dirs: 数据目录列表，会递归搜索npy和xlsx文件
-            precompute_features: 是否预计算特征(推荐True，训练更快)
-            wavelet_level: 小波分解级数
-        """
+    def __init__(self, data_dirs: list, precompute_features: bool = True,
+                 wavelet_level: int = 3, window_size: int = 800, window_count: int = 10):
         self.wavelet_level = wavelet_level
-        self.samples = []  # [(signal_or_features, collision_label, channel_label)]
+        self.window_size = window_size
+        self.window_count = window_count
+        self.samples = []  # [(signal_or_features, class_label)]
 
         for data_dir in data_dirs:
             self._load_directory(data_dir)
@@ -42,27 +54,37 @@ class CollisionDataset(Dataset):
         # 加载npy文件
         for npy_file in sorted(data_dir.rglob("*.npy")):
             signal = np.load(npy_file)
-            if signal.shape == (1000, 8):
-                signal = signal.T  # 转为(8, 1000)
-            collision_label, channel_label = self._parse_filename(npy_file.name)
-            self.samples.append((signal, collision_label, channel_label))
+            if signal.ndim == 2 and signal.shape[0] == 8000 and signal.shape[1] == 8:
+                signal = signal.T  # (8000, 8) → (8, 8000)
+            elif signal.ndim == 2 and signal.shape[1] == 8000 and signal.shape[0] == 8:
+                pass  # already (8, 8000)
+            elif signal.ndim == 2 and signal.shape[1] == 8:
+                signal = signal.T
+            elif signal.ndim == 2 and signal.shape[0] == 8:
+                pass
+            else:
+                print(f"Warning: unexpected shape {signal.shape} in {npy_file}, skipping")
+                continue
+            class_label = self._parse_class_label(npy_file.name)
+            if class_label is not None:
+                self.samples.append((signal, class_label))
 
         # 加载xlsx文件
         for xlsx_file in sorted(data_dir.rglob("*.xlsx")):
             signal = self._load_xlsx(xlsx_file)
             if signal is not None:
-                collision_label, channel_label = self._parse_filename(xlsx_file.name)
-                self.samples.append((signal, collision_label, channel_label))
+                class_label = self._parse_class_label(xlsx_file.name)
+                if class_label is not None:
+                    self.samples.append((signal, class_label))
 
     def _load_xlsx(self, filepath: Path) -> np.ndarray:
-        """读取xlsx文件，返回shape (8, 1000)的信号数组。"""
+        """读取xlsx文件，返回shape (8, 8000)的信号数组。"""
         try:
             import openpyxl
             wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
             ws = wb.active
             data = []
             for row in ws.iter_rows(values_only=True):
-                # 跳过表头行（含非数字内容）
                 try:
                     row_data = [float(v) if v is not None else 0.0 for v in row]
                     data.append(row_data)
@@ -70,10 +92,10 @@ class CollisionDataset(Dataset):
                     continue
             wb.close()
             arr = np.array(data, dtype=np.float32)
-            # 自适应shape: (1000, 8) → (8, 1000)
-            if arr.shape == (1000, 8):
+            # 自适应shape → (8, 8000)
+            if arr.shape == (8000, 8):
                 return arr.T
-            elif arr.shape == (8, 1000):
+            elif arr.shape == (8, 8000):
                 return arr
             elif arr.ndim == 2 and arr.shape[1] == 8:
                 return arr.T
@@ -86,52 +108,90 @@ class CollisionDataset(Dataset):
             print(f"Error loading {filepath}: {e}")
             return None
 
-    def _parse_filename(self, filename: str):
-        """从文件名解析标签。
+    def _parse_class_label(self, filename: str) -> int:
+        """从文件名解析6分类标签。
 
-        碰撞文件: {type}_ch{N}_{idx}.xlsx/npy (如 bike_ch4_0.xlsx, collision_ch3_0012.npy)
-        正常文件: normal_{idx}.npy
+        文件名格式:
+        - normal_{idx}.npy → 0
+        - bike_ch{N}_{idx}.xlsx / bike_{idx}.npy → 1
+        - cone_ch{N}_{idx}.xlsx / cone_{idx}.npy → 2
+        - scratch_ch{N}_{idx}.xlsx / scratch_{idx}.npy → 3
+        - dummy_ch{N}_{idx}.xlsx / dummy_{idx}.npy → 4
+        - tire_ch{N}_{idx}.xlsx / tire_{idx}.npy → 5
         """
         filename_lower = filename.lower()
 
-        # 正常数据
+        for class_name, label in CLASS_MAP.items():
+            if filename_lower.startswith(class_name):
+                return label
+
+        # 兼容旧格式
         if 'normal' in filename_lower:
-            return 0, -1
+            return 0
+        if 'collision' in filename_lower:
+            # 旧合成数据无法确定类型，跳过
+            return None
 
-        # 碰撞数据 - 匹配通道号
-        match = re.search(r'ch(\d+)', filename_lower)
-        if match:
-            channel = int(match.group(1))
-            # 通道编号从1开始则转为0-based
-            if channel >= 1 and channel <= 8:
-                channel = channel - 1  # 转为0-based索引
-            return 1, channel
-
-        # 默认当作碰撞数据(无通道信息)
-        if 'collision' in filename_lower or 'hardcollision' in filename_lower:
-            return 1, -1
-
-        return 0, -1
+        return None
 
     def _precompute(self):
         """预计算所有样本的特征向量。"""
         precomputed = []
-        for signal, collision_label, channel_label in self.samples:
-            features = extract_features(signal, self.wavelet_level)
-            precomputed.append((features, collision_label, channel_label))
+        for signal, class_label in self.samples:
+            features = extract_features(signal, self.wavelet_level,
+                                        self.window_size, self.window_count)
+            precomputed.append((features, class_label))
         self.samples = precomputed
+
+    def compute_normalization(self):
+        """计算特征的均值和标准差(用于标准化)。
+
+        流式部署中，80ms窗口会随时间在10窗历史里滚动。这里把同一窗口内
+        相同通道/特征位置的归一化参数在10个时间窗上共享，便于MCU端只
+        量化新增的24维窗口特征，而不是每次推理重算完整240维输入。
+        """
+        all_features = []
+        for data, _ in self.samples:
+            if isinstance(data, np.ndarray):
+                all_features.append(data)
+            else:
+                all_features.append(data.numpy() if hasattr(data, 'numpy') else data)
+        all_features = np.stack(all_features)
+
+        feature_dim = all_features.shape[1]
+        if self.window_count > 1 and feature_dim % self.window_count == 0:
+            window_feature_dim = feature_dim // self.window_count
+            grouped = all_features.reshape(-1, self.window_count, window_feature_dim)
+            window_mean = grouped.mean(axis=(0, 1)).astype(np.float32)
+            window_std = grouped.std(axis=(0, 1)).astype(np.float32)
+            self.feat_mean = np.tile(window_mean, self.window_count).astype(np.float32)
+            self.feat_std = np.tile(window_std, self.window_count).astype(np.float32)
+        else:
+            self.feat_mean = all_features.mean(axis=0).astype(np.float32)
+            self.feat_std = all_features.std(axis=0).astype(np.float32)
+        self.feat_std[self.feat_std < 1e-8] = 1.0  # 避免除零
+        return self.feat_mean, self.feat_std
+
+    def set_normalization(self, mean: np.ndarray, std: np.ndarray):
+        """设置外部提供的归一化参数。"""
+        self.feat_mean = mean
+        self.feat_std = std
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        data, collision_label, channel_label = self.samples[idx]
+        data, class_label = self.samples[idx]
 
         if not self.precomputed:
-            data = extract_features(data, self.wavelet_level)
+            data = extract_features(data, self.wavelet_level,
+                                    self.window_size, self.window_count)
+
+        # 特征标准化
+        if hasattr(self, 'feat_mean') and self.feat_mean is not None:
+            data = (data - self.feat_mean) / self.feat_std
 
         features = torch.tensor(data, dtype=torch.float32)
-        collision = torch.tensor(collision_label, dtype=torch.float32)
-        channel = torch.tensor(channel_label, dtype=torch.long)
+        label = torch.tensor(class_label, dtype=torch.long)
 
-        return features, collision, channel
+        return features, label

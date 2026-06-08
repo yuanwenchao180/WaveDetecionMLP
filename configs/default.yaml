@@ -3,42 +3,52 @@
 # 数据
 data:
   num_channels: 8
-  samples_per_channel: 1000
-  sample_rate: 10000  # 10kHz (1000点/100ms)
-  synthetic_normal_count: 1000
-  synthetic_collision_count: 1000
+  samples_per_channel: 8000
+  sample_rate: 10000  # 10kHz (8000点/800ms)
+  # 6分类: normal=0, bike=1, cone=2, scratch=3, dummy=4, tire=5
+  classes: [normal, bike, cone, scratch, dummy, tire]
+  num_classes: 6
+  # 推理时二分类映射: 这些类视为"碰撞"
+  collision_classes: [1, 2, 4, 5]  # bike, cone, dummy, tire
+  # 合成数据: 每类1000条
+  samples_per_class: 1000
 
 # 特征工程
 features:
-  # 时域特征: rms, peak, zcr, crest_factor
-  time_domain: [rms, peak, zcr, crest_factor]
-  # 小波特征: Haar DWT 3级分解能量
+  # 窗口化参数
+  window_ms: 80          # 80ms per window
+  window_size: 800       # 800 samples per window (80ms × 10kHz)
+  window_count: 10       # 800ms / 80ms = 10 windows
+  # 时域特征: energy_shift1, peak, max_gradient
+  time_domain: [energy, peak, max_gradient]
+  # 小波特征已在轻量时域部署方案中停用；保留字段仅兼容旧调用。
   wavelet:
     wavelet_type: haar
-    decomposition_level: 3
-    # 提取: cD1_energy, cD2_energy, cD3_energy, cA3_energy
-  features_per_channel: 8
-  total_features: 64  # 8 channels × 8 features
+    decomposition_level: 0
+  features_per_channel: 3
+  total_features: 240  # 10 windows × 8 channels × 3 time-domain features
 
 # 模型
 model:
-  input_dim: 64
-  hidden_dims: [32, 16]
-  output_dim: 1
+  input_dim: 240
+  hidden_dims: [8, 4]
+  output_dim: 6
   activation: relu
 
 # 训练
 training:
   batch_size: 64
-  epochs: 200
-  learning_rate: 0.001
+  epochs: 500
+  learning_rate: 0.005
   weight_decay: 0.0001
-  loss_type: focal  # focal / bce
+  loss_type: focal
   focal_gamma: 2.0
-  focal_alpha: 0.25
-  early_stopping_patience: 20
+  early_stopping_patience: 50
   train_ratio: 0.8
   random_seed: 42
+  scheduler: reduce_on_plateau
+  scheduler_patience: 10
+  scheduler_factor: 0.5
 
 # 推理
 inference:
@@ -47,4 +57,5 @@ inference:
 # 导出
 export:
   onnx_path: outputs/model.onnx
-  quantize_int8: false
+  onnx_quantized_path: outputs/model_int8.onnx
+  max_size_kb: 20
